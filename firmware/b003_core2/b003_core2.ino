@@ -18,7 +18,6 @@ constexpr size_t MAX_LINE = 1024;
 constexpr size_t MAX_ID = 128;
 constexpr uint32_t TAP_RETRY_MS = 2000;
 constexpr uint32_t POLL_MS = 150;
-constexpr unsigned CLEAR_POLLS = 3;
 constexpr unsigned PWM_HZ = 50;
 constexpr unsigned PWM_BITS = 14;
 constexpr char HEX_DIGITS[] = "0123456789ABCDEF";
@@ -32,10 +31,10 @@ struct Command {
 };
 
 nvs_handle_t journal;
-bool journalReady{};
+bool journalOpen{};
+bool journalWritable{};
 bool readerReady{};
 bool armed{};
-unsigned clearPolls{};
 uint32_t lastPoll{};
 m5::unit::UnitUnified units;
 m5::unit::UnitNFC reader;
@@ -54,6 +53,8 @@ void status(const char* text) {
     M5.Display.fillScreen(TFT_BLACK);
     M5.Display.setCursor(0, 0);
     M5.Display.println(text);
+    M5.Display.setCursor(8, M5.Display.height() - 22);
+    M5.Display.print("[ A ]");
 }
 
 void encodeHex(const uint8_t* bytes, size_t count, char* out) {
@@ -119,7 +120,7 @@ bool journalKey(const char* id, char (&key)[16]) {
 bool save(const char* key, const Command& command) {
     if (nvs_set_blob(journal, key, &command, sizeof(command)) == ESP_OK &&
         nvs_commit(journal) == ESP_OK) return true;
-    journalReady = false;
+    journalWritable = false;
     status("Journal write failed");
     return false;
 }
@@ -152,7 +153,7 @@ bool copyId(JsonVariantConst value, char (&target)[MAX_ID + 1]) {
 }
 
 void handleCommand(JsonDocument& doc) {
-    if (!journalReady || doc["bike_id"] != BIKE) return;
+    if (!journalOpen || doc["bike_id"] != BIKE) return;
     Command command{};
     if (!copyId(doc["command_id"], command.id) || !copyId(doc["request_id"], command.request))
         return;
@@ -175,17 +176,17 @@ void handleCommand(JsonDocument& doc) {
         if (saved.outcome == Outcome::pending) {
             saved.outcome = Outcome::failed;
             status("Interrupted command");
-            if (!save(key, saved)) return;
+            if (journalWritable) save(key, saved);
         }
         sendResult(saved);
         return;
     }
     if (error != ESP_ERR_NVS_NOT_FOUND) {
-        journalReady = false;
+        journalWritable = false;
         status("Journal read failed");
         return;
     }
-    if (!save(key, command)) return;
+    if (!journalWritable || !save(key, command)) return;
     reply(command, "ack");
     const bool ok = drive(command.unlock);
     command.outcome = ok ? Outcome::succeeded : Outcome::failed;
@@ -203,6 +204,7 @@ void receiveLine() {
              doc["client_request_id"] == tapId) {
         tapPending = false;
         memset(tapUid, 0, sizeof(tapUid));
+        if (journalWritable) status("Remove card, press A");
     }
 }
 
@@ -226,7 +228,7 @@ void serviceTap(uint32_t now) {
     if (tapAttempts == 3) {
         tapPending = false;
         memset(tapUid, 0, sizeof(tapUid));
-        status("Tap reply timeout");
+        if (journalWritable) status("Tap timeout. Remove card, press A");
         return;
     }
     JsonDocument doc;
@@ -240,18 +242,24 @@ void serviceTap(uint32_t now) {
 }
 
 void pollCards(uint32_t now) {
-    if (!readerReady || !journalReady || now - lastPoll < POLL_MS) return;
+    if (!readerReady || !journalWritable) return;
+    if (M5.BtnA.wasPressed()) {
+        if (tapPending) {
+            status("Waiting for reply. Then remove card and press A");
+        } else {
+            armed = true;
+            status("Present one card");
+        }
+    }
+    if (!armed || now - lastPoll < POLL_MS) return;
     lastPoll = now;
     using namespace m5::nfc::f;
     PICC card;
-    if (!felica.polling(card, system_code_wildcard, RequestCode::None, TimeSlot::Slot1)) {
-        if (clearPolls < CLEAR_POLLS && ++clearPolls == CLEAR_POLLS) armed = true;
-        return;
-    }
-    clearPolls = 0;
-    if (!armed) return;
+    // A failed poll can mean no card or an RF/transport error. Only a
+    // deliberate button press opens a new read window.
+    if (!felica.polling(card, system_code_wildcard, RequestCode::None, TimeSlot::Slot1)) return;
     armed = false;
-    if (tapPending) return;
+    status("Waiting for tap reply");
     encodeHex(card.idm, sizeof(card.idm), tapUid);
     newTapId();
     tapPending = true;
@@ -262,23 +270,26 @@ void pollCards(uint32_t now) {
 void setup() {
     esp_log_level_set("*", ESP_LOG_NONE);
     M5.begin();
+    M5.setTouchButtonHeightByRatio(42);
     M5.Log.setLogLevel(m5::log_target_serial, ESP_LOG_NONE);
     Serial.setRxBufferSize(2048);
     Serial.begin(115200, SERIAL_8N1);
     Serial.setDebugOutput(false);
     Serial.write('\n');  // Delimit ESP32 ROM boot output before the first JSON frame.
 
-    journalReady = nvs_open("b003-cmd-v1", NVS_READWRITE, &journal) == ESP_OK;
+    journalOpen = nvs_open("b003-cmd-v1", NVS_READWRITE, &journal) == ESP_OK;
+    journalWritable = journalOpen;
     auto config = reader.config();
     config.mode = m5::nfc::NFC::F;
     reader.config(config);
     Wire.begin(bench::nfcSda, bench::nfcScl, 400000);
     readerReady = units.add(reader, Wire) && units.begin();
-    status(!journalReady ? "Journal unavailable" :
-           !readerReady ? "NFC unavailable" : "B003 bench ready");
+    status(!journalOpen ? "Journal unavailable" :
+           !readerReady ? "NFC unavailable" : "B003 ready. Remove card, press A");
 }
 
 void loop() {
+    M5.update();
     readSerial();
     units.update();
     pollCards(millis());
