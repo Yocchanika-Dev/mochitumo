@@ -10,3 +10,5 @@ node_modules/
 *.log
 .DS_Store
 coverage/
+
+/firmware/door_core2/DoorConfig.h
