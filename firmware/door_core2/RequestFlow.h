@@ -95,13 +95,14 @@ class RequestFlow {
       result_.existingStatus = document["existing_status"] | "";
     }
 
-    // Never retry 4xx or a documented terminal error, even in a contradictory reply.
-    if ((response.status >= 400 && response.status < 500) || terminalError(result_.error)) {
+    // Retry 429 and 5xx like main; documented terminal errors still take priority.
+    if ((response.status >= 400 && response.status < 500 && response.status != 429) || terminalError(result_.error)) {
       if (result_.error.empty()) result_.error = "HTTP_CLIENT_ERROR";
       state_ = State::Rejected;
       return;
     }
-    if (response.status <= 0 || response.status == 500) {
+    if (response.status <= 0 || response.status == 429 ||
+        (response.status >= 500 && response.status < 600)) {
       if (result_.error.empty()) {
         result_.error = response.status <= 0 ? "TRANSPORT_ERROR" : "INTERNAL_ERROR";
       }

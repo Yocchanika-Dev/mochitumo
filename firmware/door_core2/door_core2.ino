@@ -1,20 +1,16 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
+#include <WiFiClientSecure.h>
 #include <esp_system.h>
+#include <time.h>
 
 #include "RequestFlow.h"
 #include "ScanWindow.h"
 #include "Core2Screen.h"
 #include "WiFiFailover.h"
 #include "NvsOperationStore.h"
-
-#if __has_include("secrets.h")
-#include "secrets.h"
-#define TERMINAL_CONFIGURED 1
-#else
-#include "secrets.example.h"
-#define TERMINAL_CONFIGURED 0
-#endif
+#include "TerminalConfig.h"
+#include "TransportPolicy.h"
 
 #ifdef TERMINAL_USE_CARD_BRIDGE
 constexpr bool DIRECT_NFC = false;
@@ -99,9 +95,27 @@ bool resultDismissed = false;
 terminal::ScanWindow scanWindow;
 Core2Screen screen;
 
+bool backendReady() {
+  return terminal::transportReady(API_URL, WiFi.status() == WL_CONNECTED, time(nullptr));
+}
+
+bool beginBackendHttp(HTTPClient& http, WiFiClient& plain, WiFiClientSecure& tls, const char* url) {
+  if (!backendReady() || !terminal::transportConfigured(url, BACKEND_CA_CERT, ALLOW_TEST_HTTP)) return false;
+  http.setConnectTimeout(CONNECT_TIMEOUT_MS);
+  http.setTimeout(HTTP_TIMEOUT_MS);
+  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+  http.useHTTP10(true);
+  if (terminal::isHttps(url)) {
+    tls.setCACert(BACKEND_CA_CERT);
+    tls.setHandshakeTimeout(4);
+    return http.begin(tls, url);
+  }
+  return http.begin(plain, url);  // Explicit isolated-test HTTP only.
+}
+
 terminal::ScreenView currentView() {
   return terminal::screenView(scanWindow, requestFlow.flow(), terminalConfigured,
-                              requestFlow.healthy(), WiFi.status() == WL_CONNECTED,
+                              requestFlow.healthy(), backendReady(),
                               resultDismissed, millis(), DIRECT_NFC, readerReady);
 }
 
@@ -162,8 +176,8 @@ void printNetworkInfo() {
 
 void checkBackendHealth() {
   printNetworkInfo();
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Health check skipped: Wi-Fi disconnected.");
+  if (!backendReady()) {
+    Serial.println("Health check skipped: waiting for Wi-Fi / verified TLS clock.");
     return;
   }
   std::string url = API_URL;
@@ -174,11 +188,9 @@ void checkBackendHealth() {
   }
   url.replace(url.size() - suffix.size(), suffix.size(), "/health");
   WiFiClient connection;
+  WiFiClientSecure tls;
   HTTPClient http;
-  http.setConnectTimeout(CONNECT_TIMEOUT_MS);
-  http.setTimeout(HTTP_TIMEOUT_MS);
-  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
-  if (!http.begin(connection, url.c_str())) {
+  if (!beginBackendHttp(http, connection, tls, url.c_str())) {
     Serial.println("Health check could not initialize HTTP.");
     return;
   }
@@ -222,16 +234,14 @@ std::string generateClientRequestId() {
 }
 
 terminal::HttpResponse postRequest(const std::string& body) {
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Wi-Fi disconnected; keep the same operation for retry.");
+  if (!backendReady()) {
+    Serial.println("Waiting for Wi-Fi / verified TLS clock; keep the same operation for retry.");
     return {-1, ""};
   }
   WiFiClient connection;
+  WiFiClientSecure tls;
   HTTPClient http;
-  http.setConnectTimeout(CONNECT_TIMEOUT_MS);
-  http.setTimeout(HTTP_TIMEOUT_MS);
-  http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
-  if (!http.begin(connection, API_URL)) return {-1, ""};
+  if (!beginBackendHttp(http, connection, tls, API_URL)) return {-1, ""};
   http.addHeader("Content-Type", "application/json");
   http.addHeader("X-Device-Id", DEVICE_ID);
   http.addHeader("X-Device-Key", DEVICE_KEY);
@@ -312,7 +322,7 @@ void serviceScan() {
   // Observe the presentation even while busy so a held card cannot submit
   // when the network or request flow later becomes available.
   const std::string uid = directReader.poll(millis());
-  if (!uid.empty() && WiFi.status() == WL_CONNECTED && requestFlow.canStart(millis())) {
+  if (!uid.empty() && backendReady() && requestFlow.canStart(millis())) {
     startRequest(uid);
   }
 }
@@ -329,8 +339,9 @@ void setup() {
     Serial.printf("Restored operation: %s\n", requestFlow.clientRequestId().c_str());
     printResult();
   }
-  if (!TERMINAL_CONFIGURED || !wifiFailover.hasConfiguredNetwork()) {
-    Serial.println("Copy secrets.example.h to secrets.h and configure Wi-Fi/device/API first.");
+  if (!TERMINAL_CONFIGURED || !wifiFailover.hasConfiguredNetwork() ||
+      !terminal::transportConfigured(API_URL, BACKEND_CA_CERT, ALLOW_TEST_HTTP)) {
+    Serial.println("Configure DoorConfig.h OR secrets.h: Wi-Fi, device, HTTPS URL and trusted CA.");
     drawScreen();
     return;
   }
@@ -349,6 +360,7 @@ void setup() {
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(false);
   WiFi.disconnect(false, false);
+  configTime(0, 0, "ntp.nict.jp", "pool.ntp.org");
   serviceWiFi();
   Serial.println("Wi-Fi failover: main -> fallback 1 -> fallback 2. Empty SSIDs skipped.");
 #ifdef TERMINAL_USE_CARD_BRIDGE
@@ -385,7 +397,7 @@ void loop() {
 
 #ifdef TERMINAL_USE_CARD_BRIDGE
   if (action == terminal::ScreenAction::Start) {
-    if (!scanWindow.active() && requestFlow.canStart(millis()) && WiFi.status() == WL_CONNECTED) {
+    if (!scanWindow.active() && requestFlow.canStart(millis()) && backendReady()) {
       scanWindow.start(generateClientRequestId(), millis());  // Internal scan ID, not an application ID.
       resultDismissed = true;
     }
@@ -406,7 +418,7 @@ void loop() {
   drawScreen();
 
   // Waiting for Wi-Fi does not spend HTTP retries or replace the operation ID.
-  if (requestFlow.due(millis()) && WiFi.status() == WL_CONNECTED && requestFlow.prepareSend(millis())) {
+  if (requestFlow.due(millis()) && backendReady() && requestFlow.prepareSend(millis())) {
     drawScreen();
     Serial.printf("POST client_request_id: %s\n", requestFlow.clientRequestId().c_str());
     const terminal::HttpResponse response = postRequest(requestFlow.body());

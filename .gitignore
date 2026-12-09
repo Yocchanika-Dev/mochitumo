@@ -14,3 +14,4 @@ coverage/
 # Door Core2 local settings
 /firmware/door_core2/secrets.h
 /firmware/door_core2/bridge.h
+/firmware/door_core2/DoorConfig.h
