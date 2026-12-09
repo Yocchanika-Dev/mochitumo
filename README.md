@@ -1,5 +1,7 @@
 # モバエコ自転車貸出IoTシステム Backend/DB
 
+ドア前の申請端末の配線・書き込み・検証は [Core2 Wi-Fi申請端末](firmware/door_core2/README.md) に記載。
+
 学校内で学生所有の自転車を貸し借りするIoTシステムです。MacBook上のNode.jsサーバーを中心に、NFC、LINE、USB接続した中継AtomS3、ESP-NOW接続した自転車側AtomS3を連携します。
 
 SQLite/NFC申請に続き、状態取得・取消、LINE向け一覧・イベント取得、署名付き正式承認、USB JSON LinesとMockを実装しました。Core2実機の新規201→同一UUID・本文で再送200はNFC担当から成功報告済みです。Backendでも対応する申請・通知イベントが各1件であることを確認しました。その実申請のLINE募集通知でも初回202・duplicate:false→グループに1件表示→同一本文再送200・duplicate:true→重複表示なしまで確認済みです。LINE専用HTTPS入口は公開疎通・サービス認証まで確認済みです。正式承認は公式Channel Secret・実LINE本人紐付けの設定待ち、USB/ESP-NOW実機は未検証です。
